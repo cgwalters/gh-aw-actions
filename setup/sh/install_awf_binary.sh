@@ -2,7 +2,7 @@
 set +o histexpand
 
 # Install AWF (Agentic Workflow Firewall) with SHA256 checksum verification
-# Usage: install_awf_binary.sh VERSION
+# Usage: install_awf_binary.sh VERSION [--repo OWNER/REPO]
 #
 # This script downloads the AWF bundle or binary from GitHub releases and verifies
 # its SHA256 checksum before installation to protect against supply chain attacks.
@@ -33,14 +33,41 @@ AWF_INSTALL_DIR="/usr/local/bin"
 AWF_INSTALL_NAME="awf"
 AWF_LIB_DIR="/usr/local/lib/awf"
 
-# Parse flags from remaining arguments
+# Parse flags from remaining arguments. The repository is deliberately an
+# allowlist rather than a free-form URL: gh-aw emits this argument from its
+# validated runtime configuration, never from workflow event content.
 ROOTLESS=false
-for arg in "${@:2}"; do
-  case "$arg" in
+while [ "$#" -gt 1 ]; do
+  shift
+  case "$1" in
+    --repo)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "ERROR: --repo requires an OWNER/REPO value" >&2
+        exit 1
+      fi
+      AWF_REPO="$1"
+      ;;
     --rootless) ROOTLESS=true ;;
-    *) echo "WARNING: Unknown argument: $arg" >&2 ;;
+    *) echo "ERROR: Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
+
+case "$AWF_REPO" in
+  github/gh-aw-firewall|cgwalters/gh-aw-firewall) ;;
+  *)
+    echo "ERROR: unsupported AWF release repository: ${AWF_REPO}" >&2
+    exit 1
+    ;;
+esac
+
+case "$AWF_VERSION" in
+  v[0-9]* ) ;;
+  *)
+    echo "ERROR: AWF version must be a v-prefixed release tag" >&2
+    exit 1
+    ;;
+esac
 
 # In rootless mode, install into the user's home directory instead of /usr/local
 # so that standard GitHub-hosted runners (where /usr/local is root-owned) work
