@@ -33,6 +33,7 @@ require("./shim.cjs");
 const { spawn, execSync } = require("child_process");
 const fs = require("fs");
 const http = require("http");
+const os = require("os");
 const path = require("path");
 const { withRetry } = require("./error_recovery.cjs");
 const { lstatGuard } = require("./symlink_guard.cjs");
@@ -70,6 +71,71 @@ function printTiming(startMs, label) {
  */
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Credential shapes that may appear in gateway stderr (bearer headers and
+ * structured `key: value` / `"key": "value"` pairs). They are replaced before
+ * the stderr is written to the workflow log.
+ */
+const gatewayCredentialRedactions = [
+  { pattern: /(Bearer\s+)\S+/gi, replacement: "$1[REDACTED]" },
+  { pattern: /((?:api[_-]?key|token|secret|password|authorization)"?\s*[:=]\s*"?)[^\s,}"]+/gi, replacement: "$1[REDACTED]" },
+];
+
+/**
+ * @param {string} text
+ * @returns {string}
+ */
+function redactGatewayDiagnostics(text) {
+  let redacted = text;
+  for (const { pattern, replacement } of gatewayCredentialRedactions) {
+    redacted = redacted.replace(pattern, replacement);
+  }
+  return redacted;
+}
+
+/**
+ * Captures unredacted stderr outside the artifact directory with owner-only
+ * permissions. The temporary directory is removed when this process exits.
+ * @returns {string}
+ */
+function createGatewayStderrPath() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-mcp-gateway-"));
+  fs.chmodSync(dir, 0o700);
+  process.on("exit", () => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  });
+  return path.join(dir, "stderr.log");
+}
+
+/**
+ * Emits redacted stderr while withholding gateway stdout, which contains the
+ * rewritten configuration and may include credentials.
+ * @param {string} stderrPath
+ * @param {string} stdoutPath
+ */
+function printGatewayStartupDiagnostics(stderrPath, stdoutPath) {
+  core.error("Gateway startup diagnostics:");
+  try {
+    const stderr = fs.readFileSync(stderrPath, "utf8");
+    core.error(stderr.trim() ? redactGatewayDiagnostics(stderr) : "Gateway stderr: (empty)");
+  } catch {
+    core.error("Gateway stderr: (empty)");
+  }
+  try {
+    if (fs.statSync(stdoutPath).size > 0) {
+      core.error("Gateway stdout was captured but is not displayed because it may contain credentials.");
+      return;
+    }
+  } catch {
+    // Missing stdout is reported as empty below.
+  }
+  core.error("Gateway stdout: (empty)");
 }
 
 /**
@@ -476,10 +542,7 @@ async function main() {
   printTiming(configReadStart, "Configuration read from stdin");
   core.info("");
 
-  // Log configuration for debugging
-  core.info("-------START MCP CONFIG-----------");
-  core.info(mcpConfig);
-  core.info("-------END MCP CONFIG-----------");
+  core.info("MCP configuration received; contents withheld because it may contain credentials.");
   core.info("");
 
   // -----------------------------------------------------------------------
@@ -505,12 +568,7 @@ async function main() {
       core.error(`Context line: ${parseContext.lineText}`);
     }
     core.error("");
-    core.error("Configuration content:");
-    const lines = mcpConfig.split("\n");
-    core.error(lines.slice(0, 50).join("\n"));
-    if (lines.length > 50) {
-      core.error("... (truncated, showing first 50 lines)");
-    }
+    core.error("Configuration content is withheld because it may contain credentials.");
     core.setFailed("ERROR: Configuration is not valid JSON");
     return;
   }
@@ -563,8 +621,7 @@ async function main() {
   }
   core.info("");
 
-  core.info(`Starting gateway with container: ${dockerCommand}`);
-  core.info(`Full docker command: ${dockerCommand}`);
+  core.info("Starting gateway container...");
   core.info("");
 
   const gatewayStartTime = nowMs();
@@ -579,9 +636,11 @@ async function main() {
   args = injectCustomGatewayEnvArgs(args);
 
   const outputFd = fs.openSync(outputPath, "w", 0o600);
+  const stderrPath = createGatewayStderrPath();
+  const stderrFd = fs.openSync(stderrPath, "w", 0o600);
 
   const child = spawn(cmd, args, {
-    stdio: ["pipe", outputFd, "ignore"],
+    stdio: ["pipe", outputFd, stderrFd],
     env: { ...process.env, MCP_GATEWAY_LOG_DIR: logDir },
     detached: true,
   });
@@ -614,12 +673,7 @@ async function main() {
   } else {
     core.error("ERROR: Gateway process exited immediately after start");
     core.error("");
-    core.error("Gateway stdout output:");
-    try {
-      core.error(fs.readFileSync(outputPath, "utf8"));
-    } catch {
-      core.error("No stdout output available");
-    }
+    printGatewayStartupDiagnostics(stderrPath, outputPath);
     core.setFailed("ERROR: Gateway process exited immediately after start");
     return;
   }
@@ -635,12 +689,7 @@ async function main() {
   if (!isProcessAlive(gatewayPid)) {
     core.error(`ERROR: Gateway process (PID: ${gatewayPid}) exited during initialization`);
     core.error("");
-    core.error("Gateway stdout (errors are written here per MCP Gateway Specification):");
-    try {
-      core.error(fs.readFileSync(outputPath, "utf8"));
-    } catch {
-      core.error("No stdout output available");
-    }
+    printGatewayStartupDiagnostics(stderrPath, outputPath);
     core.setFailed(`ERROR: Gateway process (PID: ${gatewayPid}) exited during initialization`);
     return;
   }
@@ -739,12 +788,7 @@ async function main() {
       core.error("Could not list docker containers");
     }
     core.error("");
-    core.error("Gateway stdout (errors are written here per MCP Gateway Specification):");
-    try {
-      core.error(fs.readFileSync(outputPath, "utf8"));
-    } catch {
-      core.error("No stdout output available");
-    }
+    printGatewayStartupDiagnostics(stderrPath, outputPath);
     core.error("");
     core.error("Checking network connectivity to gateway port...");
     try {
@@ -797,12 +841,7 @@ async function main() {
   if (outputSize === 0) {
     core.error("ERROR: Gateway did not write output configuration");
     core.error("");
-    core.error("Gateway stdout (should contain error or config):");
-    try {
-      core.error(fs.readFileSync(outputPath, "utf8"));
-    } catch {
-      core.error("No stdout output available");
-    }
+    printGatewayStartupDiagnostics(stderrPath, outputPath);
     try {
       process.kill(gatewayPid);
     } catch {
@@ -829,8 +868,8 @@ async function main() {
   if (gatewayOutput.error) {
     core.error("ERROR: Gateway returned an error payload instead of configuration");
     core.error("");
-    core.error("Gateway error details:");
-    core.error(JSON.stringify(gatewayOutput, null, 2));
+    core.error(`Gateway error: ${redactGatewayDiagnostics(typeof gatewayOutput.error === "string" ? gatewayOutput.error : JSON.stringify(gatewayOutput.error))}`);
+    printGatewayStartupDiagnostics(stderrPath, outputPath);
     try {
       process.kill(gatewayPid);
     } catch {
@@ -1056,6 +1095,7 @@ if (require.main === module) {
 
 module.exports = {
   applyOTLPIgnoreIfMissing,
+  createGatewayStderrPath,
   detectEngineType,
   getOTLPIfMissingMode,
   hasNonEmptyOTLPHeaders,
@@ -1063,5 +1103,7 @@ module.exports = {
   getJSONParseErrorContext,
   injectCustomGatewayEnvArgs,
   normalizeSinkVisibilityEncoding,
+  printGatewayStartupDiagnostics,
+  redactGatewayDiagnostics,
   resolveCopilotConfigPaths,
 };
